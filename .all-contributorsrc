@@ -238,6 +238,33 @@
         "code",
         "bug"
       ]
+    },
+    {
+      "login": "Melioli",
+      "name": "Meliodas",
+      "avatar_url": "https://avatars.githubusercontent.com/u/31974197?v=4",
+      "profile": "https://github.com/Melioli",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "YinCQL",
+      "name": "YinCQL",
+      "avatar_url": "https://avatars.githubusercontent.com/u/71113782?v=4",
+      "profile": "https://github.com/YinCQL",
+      "contributions": [
+        "bug"
+      ]
+    },
+    {
+      "login": "Hellyon",
+      "name": "Ilyace Benjelloun",
+      "avatar_url": "https://avatars.githubusercontent.com/u/33961650?v=4",
+      "profile": "https://github.com/Hellyon",
+      "contributions": [
+        "bug"
+      ]
     }
   ],
   "contributorsPerLine": 7,

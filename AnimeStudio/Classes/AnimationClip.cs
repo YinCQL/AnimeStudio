@@ -7,7 +7,7 @@ namespace AnimeStudio
 {
     public static class USE_ZZZ_ACL_V2
     {
-        public static bool enabled = false; // switch to use the acl fix dll
+        public static bool enabled = true;
     }
     public class Keyframe<T> : IYAMLExportable where T : IYAMLExportable
     {
@@ -1037,14 +1037,20 @@ namespace AnimeStudio
 
     public class ZZZACLClip : MHYACLClip
     {
-        public byte[] m_DatabaseData;
+        // ZZZ stores database metadata in m_databaseData and the streamed quality-tier
+        // bulk data in AnimationClip's StreamingInfo resource.
+        public byte[] m_DatabaseData = Array.Empty<byte>();
 
         public byte[] m_TransformData
         {
             get
             {
-                var transform_data_size = (int)BitConverter.ToUInt32(m_ClipData, 0);
-                return (new ArraySegment<byte>(m_ClipData, 0, transform_data_size)).ToArray();
+                if (m_ClipData == null || m_ClipData.Length < sizeof(uint))
+                    throw new InvalidDataException("ZZZ ACL transform header is truncated.");
+                var transformSize = checked((int)BitConverter.ToUInt32(m_ClipData, 0));
+                if (transformSize < 32 || transformSize > m_ClipData.Length)
+                    throw new InvalidDataException("ZZZ ACL transform size is invalid.");
+                return m_ClipData.AsSpan(0, transformSize).ToArray();
             }
         }
 
@@ -1052,21 +1058,20 @@ namespace AnimeStudio
         {
             get
             {
-                var transform_data_size = (int)BitConverter.ToUInt32(m_ClipData, 0);
-                if (m_ClipData.Length > transform_data_size)
-                {
-                    var scalar_data_offset = 16 * ((transform_data_size + 15) / 16);
-
-                    if (m_ClipData.Length == scalar_data_offset)
-                    {
-                        Logger.Warning($"ZZZACLClip lacks scalar tracks. Proceeding without...");
-                        return null;
-                    }
-
-                    var scalar_data_size = (int)BitConverter.ToUInt32(m_ClipData, scalar_data_offset);
-                    return (new ArraySegment<byte>(m_ClipData, scalar_data_offset, scalar_data_size)).ToArray();
-                }
-                return null;
+                if (m_ClipData == null || m_ClipData.Length < sizeof(uint))
+                    throw new InvalidDataException("ZZZ ACL transform header is truncated.");
+                var transformSize = checked((int)BitConverter.ToUInt32(m_ClipData, 0));
+                var scalarOffset = checked(16 * ((transformSize + 15) / 16));
+                if (transformSize < 32 || scalarOffset > m_ClipData.Length)
+                    throw new InvalidDataException("ZZZ ACL scalar offset is invalid.");
+                if (scalarOffset == m_ClipData.Length)
+                    return Array.Empty<byte>();
+                if (m_ClipData.Length - scalarOffset < sizeof(uint))
+                    throw new InvalidDataException("ZZZ ACL scalar header is truncated.");
+                var scalarSize = checked((int)BitConverter.ToUInt32(m_ClipData, scalarOffset));
+                if (scalarSize < 32 || scalarSize > m_ClipData.Length - scalarOffset)
+                    throw new InvalidDataException("ZZZ ACL scalar size is invalid.");
+                return m_ClipData.AsSpan(scalarOffset, scalarSize).ToArray();
             }
         }
     }
@@ -1394,11 +1399,14 @@ namespace AnimeStudio
         public uint m_Type;
         public uint m_Index;
 
+        // ZZZ character AnimatorControllers still serialize m_TypeID (removed in Unity 5.5); other ZZZ controllers (scene props) do not
+        private static bool HasZZZTypeID(ObjectReader reader) => reader.Game.Type.IsZZZ() && reader.serializedType != null && reader.serializedType.Match("9860551FBCD452140FD34D9A51C380DE");
+
         public ValueConstant(ObjectReader reader)
         {
             var version = reader.version;
             m_ID = reader.ReadUInt32();
-            if (version[0] < 5 || (version[0] == 5 && version[1] < 5))//5.5 down
+            if (version[0] < 5 || (version[0] == 5 && version[1] < 5) || HasZZZTypeID(reader))//5.5 down
             {
                 m_TypeID = reader.ReadUInt32();
             }
@@ -1590,7 +1598,7 @@ namespace AnimeStudio
         public bool m_KeepOriginalPositionXZ;
         public bool m_HeightFromFeet;
         public bool m_ReducedDeltaValue;
-        public static bool HasShortIndexArray(SerializedType type) => type.Match("E708B1872AE48FD688AC012DF4A7A178") || type.Match("055AA41C7639327940F8900103A10356") || type.Match("82E1E738FBDE87C5A8DAE868F0578A4D");
+        public static bool HasShortIndexArray(SerializedType type) => type.Match("AC7ACA4D7AF2D1C1A4498E0FC82DA456") || type.Match("E708B1872AE48FD688AC012DF4A7A178") || type.Match("055AA41C7639327940F8900103A10356") || type.Match("82E1E738FBDE87C5A8DAE868F0578A4D");
         public ClipMuscleConstant() { }
 
         public ClipMuscleConstant(ObjectReader reader)
@@ -1629,7 +1637,50 @@ namespace AnimeStudio
             m_CycleOffset = reader.ReadSingle();
             m_AverageAngularSpeed = reader.ReadSingle();
 
-            if ((reader.Game.Type.IsSR() && HasShortIndexArray(reader.serializedType)) || reader.Game.Type.IsZZZ())
+            // Everything after m_AverageAngularSpeed is read by ReadTail, and its first field (m_IndexArray) has
+            // no width marker: Int16 or Int32 is only known from the game and, for SR, from the type hash. The hash
+            // list lags behind HSR updates (4.5+ ships a new one) and a wrong guess shifts every field after it, so
+            // a wrong guess rewinds to tailStart and retries the other width. When the first guess is right (every
+            // case that worked before) nothing changes
+            var tailStart = reader.Position;
+            var preferShort = reader.Game.Type.IsZZZ() || (reader.Game.Type.IsSR() && HasShortIndexArray(reader.serializedType));
+            if (!TryReadTail(reader, preferShort))
+            {
+                reader.Position = tailStart;
+                if (TryReadTail(reader, !preferShort))
+                {
+                    Logger.Warning($"ClipMuscleConstant: m_IndexArray did not parse as {(preferShort ? "Int16" : "Int32")} for {reader.Game.Type}, read as {(preferShort ? "Int32" : "Int16")}");
+                }
+                else
+                {
+                    reader.Position = tailStart;
+                    ReadTail(reader, preferShort);
+                }
+            }
+        }
+
+        // Runs ReadTail and tells whether the result can be trusted. With the wrong width the counts that follow
+        // m_IndexArray are read as garbage: that usually throws (end of stream, huge allocation), and otherwise
+        // leaves the position past the end of the data or indices outside [-1, 65535]
+        private bool TryReadTail(ObjectReader reader, bool shortIndexArray)
+        {
+            try
+            {
+                ReadTail(reader, shortIndexArray);
+                return reader.Position <= reader.Length && m_IndexArray.All(x => x >= -1 && x <= ushort.MaxValue);
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        // Reads the rest of ClipMuscleConstant, from m_IndexArray to the trailing bool flags. The width of the
+        // m_IndexArray elements (Int16 or Int32) is the only part that depends on shortIndexArray
+        private void ReadTail(ObjectReader reader, bool shortIndexArray)
+        {
+            var version = reader.version;
+            if (shortIndexArray)
             {
                 m_IndexArray = reader.ReadInt16Array().Select(x => (int)x).ToArray();
             }
